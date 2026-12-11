@@ -2,52 +2,104 @@
 #define PIPES_H
 
 #include <iostream>
-#include <string> 
+#include <string>
 #include <vector>
 #include <unistd.h>
 #include <sys/wait.h>
 
 using namespace std;
 
+// Runs a pipeline with any number of commands: cmd1 | cmd2 | ... | cmdN
 void executePipe(vector<string>& tokens)
 {
-    vector<char*> args1,args2;
-    int pipefd[2];
-    pipe(pipefd);
-    bool flag=0;
-    for(auto& token:tokens)
+    // 1. split the tokens into separate commands at every "|"
+    vector<vector<string>> commands;
+    vector<string> current;
+    for(int i=0;i<tokens.size();i++)
     {
-        if(token=="|")
+        if(tokens[i]=="|")
         {
-            flag=1;continue;
+            commands.push_back(current);
+            current.clear();
         }
-        if(flag==0)args1.push_back(&token[0]);
-        else args2.push_back(&token[0]);
+        else
+            current.push_back(tokens[i]);
     }
-    args1.push_back(nullptr);
-    args2.push_back(nullptr);
-    int pid1=fork(); 
-    if(pid1==0)
+    commands.push_back(current);
+
+    // every command between pipes must have at least one word (catches "ls |" or "| wc")
+    for(int i=0;i<commands.size();i++)
     {
-        close(pipefd[0]);
-        dup2(pipefd[1],STDOUT_FILENO);
-        execvp(args1[0],args1.data());
-        exit(1);
-        close(pipefd[1]);
+        if(commands[i].empty())
+        {
+            cerr<<"myshell: syntax error near '|'"<<endl;
+            return;
+        }
     }
-    int pid2=fork();
-    if(pid2==0)
+
+    int n=commands.size();
+    vector<pid_t> pids;
+    int prev_read=-1;   // read end of the pipe coming from the previous command
+
+    // 2. start each command, connecting it to its neighbours with pipes
+    for(int i=0;i<n;i++)
     {
-        close(pipefd[1]);
-        dup2(pipefd[0],STDIN_FILENO);
-        execvp(args2[0],args2.data());
-        exit(1);
-        close(pipefd[0]);
+        int pipefd[2];
+        bool has_next=(i<n-1);
+        if(has_next && pipe(pipefd)<0)
+        {
+            perror("pipe");
+            break;
+        }
+
+        pid_t pid=fork();
+        if(pid==0)
+        {
+            // child: stdin comes from the previous command (if any)
+            if(prev_read!=-1)
+            {
+                dup2(prev_read,STDIN_FILENO);
+                close(prev_read);
+            }
+            // child: stdout goes to the next command (if any)
+            if(has_next)
+            {
+                close(pipefd[0]);
+                dup2(pipefd[1],STDOUT_FILENO);
+                close(pipefd[1]);
+            }
+            vector<char*> args;
+            for(int j=0;j<commands[i].size();j++)
+                args.push_back(&commands[i][j][0]);
+            args.push_back(nullptr);
+            execvp(args[0],args.data());
+            cerr<<"myshell: command not found: "<<commands[i][0]<<endl;
+            _exit(1);
+        }
+        else if(pid<0)
+        {
+            perror("fork");
+            break;
+        }
+
+        // parent: close the pipe ends it no longer needs
+        if(prev_read!=-1)
+            close(prev_read);
+        if(has_next)
+        {
+            close(pipefd[1]);
+            prev_read=pipefd[0];
+        }
+        else
+            prev_read=-1;
+        pids.push_back(pid);
     }
-    close(pipefd[0]);
-    close(pipefd[1]);
-    wait(nullptr);
-    wait(nullptr);
+    if(prev_read!=-1)
+        close(prev_read);
+
+    // 3. wait for exactly the processes in this pipeline
+    for(int i=0;i<pids.size();i++)
+        waitpid(pids[i],nullptr,0);
 }
 
 
